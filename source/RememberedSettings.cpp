@@ -869,6 +869,7 @@ namespace rememberedsettings
 		{
 			logger::warn("Remembered settings: a backup or restore has run for 5 minutes - no longer waiting for it");
 			g_busy = false;
+			scripts::AbandonMemoryDrive();  // 2.6.0: its drive flag went with it, or presses stayed unrecorded
 		}
 		return g_busy.load();
 	}

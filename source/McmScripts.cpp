@@ -682,7 +682,10 @@ namespace mcmloader::scripts
 				g_queue.clear();
 				return;
 			}
-			std::erase_if(g_queue, [](const Op& a_op) { return !a_op.change; });
+			// 2.6.0: a backup / restore / press drive's ops are kept too. Erasing them (the player left a page mid-restore)
+			// dropped "memory: done", g_memoryDriving stayed set for the rest of the game, and every button press after it
+			// went unrecorded with no message (combined run B-20261202-223753-e6a3).
+			std::erase_if(g_queue, [](const Op& a_op) { return !a_op.change && !a_op.name.starts_with("memory: "); });
 		}
 
 		// Main thread: one call on the config script. a_then runs on a VM thread once it has finished.
@@ -2688,6 +2691,11 @@ namespace mcmloader::scripts
 				amf::Call(a_done)();
 			} });
 		}
+	}
+
+	void AbandonMemoryDrive()
+	{
+		if (g_memoryDriving.exchange(false)) { logger::warn("MCM scripts: the settings drive was given up - the player's presses and changes are recorded again"); }
 	}
 
 	bool MemoryIdle()

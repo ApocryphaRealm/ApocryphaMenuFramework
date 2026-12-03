@@ -101,6 +101,9 @@ namespace mcmloader::scripts
 	bool MemorySnapshot(const std::string& a_key, std::function<void(std::vector<MemoryOption>)> a_done);
 	bool MemoryRestore(const std::string& a_key, std::vector<MemoryOption> a_records, std::function<void(int, int)> a_done);
 	bool MemoryIdle();
+	// 2.6.0: Remembered settings gave up on a drive (its 5-minute limit): the driving flag is released, so the player's
+	// presses and changes are recorded again.
+	void AbandonMemoryDrive();
 	// 2.6.0 PRESETS' BUTTON PRESSES (Presets.h; a modlist author's request: start Frostfall for the players). Opens the menu,
 	// then for each press in order builds its page, finds the row by type, raw label and nth - a row not found is skipped and
 	// logged, never guessed - makes the page's own SelectOption call, answers each question it asks from a_answers in order
