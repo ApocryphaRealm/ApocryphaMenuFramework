@@ -21,7 +21,7 @@ Written as changes happen, not reconstructed afterwards (rule 61). Each version 
 >   through `rules-version.ps1 -Action bump`, both of which take their arithmetic from that same
 >   tool. A number typed by hand is wrong until the tool agrees.
 
-## 2.6.0 - 2026-12-02 - untested
+## 2.6.0 - 2026-12-02 - working
 
 ### Added
 - Presets can hold BUTTON PRESSES (a modlist author's request on Nexus: start Frostfall for the players). A button pressed on a SkyUI script menu's page - a text row, or a switch that turns out to be a button - is noted with its menu, page, label (and which of the same label) and the answer given to any confirm box it raised. Settings > General > Presets lists this session's presses under 'Button presses a save takes', each with a switch (off; the presses the preset in use already holds are on). Loading a preset presses them after its values, in order, one call at a time through the script menus' queue, waiting for each (and its confirm box, answered as recorded; a question with no recorded answer gets no) before the next, up to two minutes each. Each press is made at most once per saved game, marked in that save's .amf-state.ini; a row not found on its page is skipped and logged, never guessed. The comparison before a load lists them (will be pressed / already pressed in this save / menu not in this game) under one switch. Modlist presets in Data\SKSE\Plugins\ApocryphaMenuFramework\Presets carry them the same way. Stored in the preset's own top-level 'actions' list with presetVersion still 1, so AMF 2.3.0-2.5.x loads such a preset and ignores the presses. DevBench amf.menu op=presets: do=presses, do=actions {name}, do=replay {name}, save {actions:[ids]}, load {actions:bool}. All new text in the eleven languages
@@ -29,6 +29,11 @@ Written as changes happen, not reconstructed afterwards (rule 61). Each version 
 ### Fixed
 - Button presses are recorded again after a settings restore or backup is interrupted (leaving a script menu's page mid-restore used to stop all press recording for the rest of the game, with no message).
 - A new game no longer starts with the per-save state of the save played before it (the values in memory were kept until the first save of the new game)
+
+### Known
+- A script menu whose settings restore is interrupted by opening its page is counted as not found and is not retried in that game, so its remembered values may stay as they were until the next game.
+- Replaying a recorded answer to a confirm box (Yes / No raised by the button) is built but not yet tested in game.
+- A button with no label cannot be recorded as a press - the page has nothing to find it by again.
 
 ## 2.5.0 - 2026-11-23 - untested
 
