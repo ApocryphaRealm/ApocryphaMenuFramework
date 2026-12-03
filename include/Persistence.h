@@ -30,6 +30,10 @@ namespace persistence
 	void OnPreLoadGame(std::string_view a_saveName);
 	void OnPostLoadGame(bool a_loadSucceeded);
 
+	// kNewGame (2.6.0): a new game has no state - the values of the save played before it are dropped, or a new game
+	// would inherit them (a preset's button press marked done there would never be pressed in the new game).
+	void OnNewGame();
+
 	// Kept internal-but-declared: the actual file read, given a known-good name.
 	void OnLoadGame(std::string_view a_saveName);
 

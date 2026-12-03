@@ -7,6 +7,8 @@
 #include "RememberedCore.h"
 #include "McmShared.h"
 #include "McmStyle.h"
+#include "Presets.h"
+#include "PresetsCore.h"
 #include "PreciseSlider.h"
 #include "Registry.h"
 #include "Settings.h"
@@ -38,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <thread>
 
 #undef GetObject
@@ -367,6 +370,15 @@ namespace mcmloader::scripts
 		// changes, so nothing is recorded, and no player is there to answer a question.
 		std::atomic<bool> g_memoryDriving{ false };
 
+		// 2.6.0 presets' button presses (Presets.h). Under g_captureMutex:
+		//   g_pressAnswers - the answers the PLAYER gave while the press now running waited (cleared when a press starts),
+		//                    kept with the press as an action;
+		//   g_replayAnswers - while a preset replays a press (g_pressReplay), the recorded answers, given in order to the
+		//                    questions that press asks; a question with none left is answered no (the safe answer) and logged.
+		std::vector<bool> g_pressAnswers;
+		std::deque<bool> g_replayAnswers;
+		std::atomic<bool> g_pressReplay{ false };
+
 		void Answer(bool a_yes);
 
 		bool EndsWith(std::string_view a_s, std::string_view a_tail)
@@ -415,12 +427,37 @@ namespace mcmloader::scripts
 					g_message.accept = strings.size() > 1 ? strings[1] : std::string("$Accept");
 					g_message.cancel = strings.size() > 2 ? strings[2] : std::string();
 					g_message.mod = g_open.load();
-					logger::info("MCM scripts: the mod asked a question (ShowMessage) - {}", driving ? "answered yes: the player said yes to reach the remembered value" : "shown as AMF's popup");
+					logger::info("MCM scripts: the mod asked a question (ShowMessage) - {}", !driving ? "shown as AMF's popup" :
+						g_pressReplay.load() ? "a preset's button press: answered as recorded" : "answered yes: the player said yes to reach the remembered value");
 				}
 			}
 			// A replay has no window to show the question in. Left pending it would hold the queue for good (the watchdog
-			// waits for a question showing), so it takes the answer that led to the value being replayed.
-			if (isMessage && driving) { Answer(true); }
+			// waits for a question showing), so it takes the answer that led to the value being replayed - for a preset's
+			// button press (2.6.0), the answer the player gave when it was recorded.
+			if (isMessage && driving)
+			{
+				bool yes = true;
+				if (g_pressReplay.load())
+				{
+					bool recorded = false;
+					{
+						std::scoped_lock lock(g_captureMutex);
+						if (!g_replayAnswers.empty())
+						{
+							yes = g_replayAnswers.front();
+							g_replayAnswers.pop_front();
+							recorded = true;
+						}
+					}
+					if (!recorded)
+					{
+						yes = false;
+						logger::warn("presets: the button press asked a question it did not ask when it was recorded - answered no");
+					}
+					else { logger::info("presets: the button press's question answered {} as recorded", yes ? "yes" : "no"); }
+				}
+				Answer(yes);
+			}
 		}
 
 		class InvokeStringAForwarder : public RE::BSScript::IFunction
@@ -534,12 +571,16 @@ namespace mcmloader::scripts
 			std::string name;
 			std::function<void(std::function<void()>)> run;
 			bool change = false;  // a value on its way to the script: leaving the page must not lose it
+			// 2.6.0: how long the watchdog lets this op run before the queue moves on. A preset's button press waits longer:
+			// a mod's start-up button can run a while inside its OnOptionSelect, and the next press must not start under it.
+			int timeoutSec = 15;
 		};
 
 		std::mutex g_queueMutex;
 		std::deque<Op> g_queue;
 		bool g_busy = false;
 		Clock::time_point g_busySince{};
+		int g_busyTimeoutSec = 15;
 		std::string g_busyWith;
 		unsigned g_busyTicket = 0;
 
@@ -579,6 +620,7 @@ namespace mcmloader::scripts
 				op = std::move(g_queue.front());
 				g_queue.pop_front();
 				g_busyWith = op.name;
+				g_busyTimeoutSec = op.timeoutSec > 0 ? op.timeoutSec : 15;
 				ticket = ++g_busyTicket;
 			}
 			auto finished = std::make_shared<std::atomic<bool>>(false);
@@ -610,9 +652,11 @@ namespace mcmloader::scripts
 		{
 			bool stalled = false;
 			std::string with;
+			int limit = 15;
 			{
 				std::scoped_lock lock(g_queueMutex);
-				stalled = g_busy && Clock::now() - g_busySince > std::chrono::seconds(15);
+				limit = g_busyTimeoutSec;
+				stalled = g_busy && Clock::now() - g_busySince > std::chrono::seconds(limit);
 				with = g_busyWith;
 			}
 			{
@@ -620,7 +664,7 @@ namespace mcmloader::scripts
 				if (g_message.pending) { stalled = false; }
 			}
 			if (!stalled) { return; }
-			logger::warn("MCM scripts: \"{}\" has not finished after 15 s - the queue moves on without it", with);
+			logger::warn("MCM scripts: \"{}\" has not finished after {} s - the queue moves on without it", with, limit);
 			{
 				std::scoped_lock lock(g_queueMutex);
 				g_busy = false;
@@ -915,13 +959,26 @@ namespace mcmloader::scripts
 		//
 		// A toggle that was pressed and reports the same value is a button, not a setting; so is a row its words name as one
 		// (Reset, Uninstall...). Those are never played back. a_before is empty when the page was left before the change ran.
-		void RememberChange(int a_mod, const std::string& a_page, const std::vector<Option>& a_before, const std::vector<Option>& a_after, int a_slot, int a_menuIndex)
+		//
+		// 2.6.0 (a_pressed: the change was a SelectOption, a press): a text row pressed, or a toggle found to be a button, is
+		// also noted as a BUTTON PRESS a preset can take (presets::NotePress) - named as the player saw it before the press
+		// (a "Start" row may say "Stop" once pressed), with the answers given to the questions it asked.
+		void RememberChange(int a_mod, const std::string& a_page, const std::vector<Option>& a_before, const std::vector<Option>& a_after, int a_slot, int a_menuIndex,
+			bool a_pressed = false)
 		{
 			if (g_memoryDriving.load() || a_slot < 0 || a_slot >= static_cast<int>(a_after.size())) { return; }
 			std::string key;
 			std::string entry;
 			std::vector<rememberedsettings::Record> records;
 			std::optional<rememberedsettings::Record> button;
+			std::optional<presetscore::Action> press;
+			std::vector<bool> answers;
+			if (a_pressed)
+			{
+				std::scoped_lock lock(g_captureMutex);
+				answers = std::move(g_pressAnswers);
+				g_pressAnswers.clear();
+			}
 			{
 				std::scoped_lock lock(g_mutex);
 				if (a_mod < 0 || a_mod >= static_cast<int>(g_mods.size())) { return; }
@@ -965,6 +1022,42 @@ namespace mcmloader::scripts
 						if (it != was.end() && it->second != MemoryValue(o)) { records.push_back(record(o, nth, -1)); }
 					}
 				}
+				if (a_pressed)
+				{
+					// the row as the player pressed it: from the page before the press when it was read, else as rebuilt
+					const bool fromBefore = a_slot < static_cast<int>(a_before.size()) && a_before[a_slot].type != kEmpty;
+					const std::vector<Option>& seenList = fromBefore ? a_before : a_after;
+					const Option& pressed = seenList[a_slot];
+					const bool isButton = pressed.type == kText || (pressed.type == kToggle && button.has_value());
+					if (!isButton)
+					{
+						logger::debug("presets: \"{}\" was pressed but holds a value ({}) - a setting, not a button press", pressed.text, TypeName(pressed.type));
+					}
+					else if (pressed.text.empty())
+					{
+						logger::info("presets: a button with no label was pressed on \"{}\" - not kept as a press (a preset could only guess at it)", a_page);
+					}
+					else
+					{
+						presetscore::Action a;
+						a.menu = key;
+						a.entry = entry;
+						a.page = a_page;
+						a.type = pressed.type == kToggle ? "toggle" : "text";
+						a.text = pressed.text;
+						a.nth = NthOf(seenList, a_slot);
+						a.answers = answers;
+						const std::string shownPage = a_page.empty() ? std::string() : Tr(&mod.translations, a_page);
+						const std::string shownRow = Tr(&mod.translations, pressed.text);
+						a.shown = shownPage.empty() ? shownRow : shownPage + " > " + shownRow;
+						press = std::move(a);
+					}
+				}
+			}
+			if (press)
+			{
+				logger::info("presets: button press noted - {} ({} answer(s) given)", presetscore::ActionLabel(*press), press->answers.size());
+				presets::NotePress(*press);
 			}
 			if (button) { rememberedsettings::ForgetSetting(key, *button); }
 			if (!records.empty()) { rememberedsettings::RememberAll(key, entry, records); }
@@ -985,9 +1078,16 @@ namespace mcmloader::scripts
 				page = g_session.page;
 				pageName = g_session.pageName;
 			}
-			Op op{ a_key, name, [a_mod, a_slot, page, pageName, a_request, a_accept, a_acceptArgs, a_menuIndex](std::function<void()> a_done) {
+			// 2.6.0: a SelectOption is a press - the answers given while it runs belong to it (RememberChange)
+			const bool pressed = std::string_view(a_accept) == "SelectOption";
+			Op op{ a_key, name, [a_mod, a_slot, page, pageName, a_request, a_accept, a_acceptArgs, a_menuIndex, pressed](std::function<void()> a_done) {
 				const auto config = ScriptOf(a_mod);
 				if (!config) { amf::Call(a_done)(); return; }
+				if (pressed)
+				{
+					std::scoped_lock lock(g_captureMutex);
+					g_pressAnswers.clear();
+				}
 				// the page as it was, for what this change moves; left empty once the page was left (QueueClose keeps this op)
 				auto before = std::make_shared<std::vector<Option>>();
 				if (g_open.load() == a_mod)
@@ -995,25 +1095,25 @@ namespace mcmloader::scripts
 					std::scoped_lock lock(g_mutex);
 					*before = g_session.options;
 				}
-				auto accept = [a_mod, a_slot, page, pageName, a_menuIndex, config, a_accept, a_acceptArgs, before, a_done]() {
-					if (!Call(config, a_accept, amf::Call(a_acceptArgs)(), [a_mod, a_slot, page, pageName, a_menuIndex, config, before, a_done](const RE::BSScript::Variable&) {
+				auto accept = [a_mod, a_slot, page, pageName, a_menuIndex, pressed, config, a_accept, a_acceptArgs, before, a_done]() {
+					if (!Call(config, a_accept, amf::Call(a_acceptArgs)(), [a_mod, a_slot, page, pageName, a_menuIndex, pressed, config, before, a_done](const RE::BSScript::Variable&) {
 							if (g_open.load() == a_mod)
 							{
-								Rebuild(a_mod, config, [a_mod, a_slot, pageName, a_menuIndex, before, a_done]() {
+								Rebuild(a_mod, config, [a_mod, a_slot, pageName, a_menuIndex, pressed, before, a_done]() {
 									std::vector<Option> after;
 									if (g_open.load() == a_mod)
 									{
 										std::scoped_lock lock(g_mutex);
 										after = g_session.options;
 									}
-									RememberChange(a_mod, pageName, *before, after, a_slot, a_menuIndex);
+									RememberChange(a_mod, pageName, *before, after, a_slot, a_menuIndex, pressed);
 									amf::Call(a_done)();
 								});
 								return;
 							}
 							if (page == -2) { amf::Call(a_done)(); return; }
-							ReadPage(config, page, pageName, [a_mod, a_slot, pageName, a_menuIndex, a_done](std::vector<Option> a_after) {
-								RememberChange(a_mod, pageName, {}, a_after, a_slot, a_menuIndex);
+							ReadPage(config, page, pageName, [a_mod, a_slot, pageName, a_menuIndex, pressed, a_done](std::vector<Option> a_after) {
+								RememberChange(a_mod, pageName, {}, a_after, a_slot, a_menuIndex, pressed);
 								amf::Call(a_done)();
 							});
 						}))
@@ -1148,6 +1248,8 @@ namespace mcmloader::scripts
 				std::scoped_lock lock(g_captureMutex);
 				if (!g_message.pending) { return; }
 				g_message.pending = false;
+				// 2.6.0: the player's answer, kept with the button press it belongs to (a preset may take that press)
+				if (!g_memoryDriving.load()) { g_pressAnswers.push_back(a_yes); }
 			}
 			logger::info("MCM scripts: question answered {}", a_yes ? "yes" : "no");
 			if (const auto tasks = SKSE::GetTaskInterface())
@@ -2444,6 +2546,135 @@ namespace mcmloader::scripts
 			Build(a_mod, config, pageIndex, r.page, apply);
 		}
 
+		// ------------------------------------------------------------------ 2.6.0 presets' button presses (MemoryPress)
+
+		struct PressState
+		{
+			std::vector<PressSpec> presses;
+			std::vector<int> results;   // one PressResult per press; kPressFailed until it is sent
+		};
+
+		// The slot of the row a press names on the page built now: same option type, same raw label, the nth of those.
+		int FindPressSlot(int a_type, const std::string& a_text, int a_nth)
+		{
+			int seen = 0;
+			std::scoped_lock lock(g_mutex);
+			for (int i = 0; i < kSlots; ++i)
+			{
+				const Option& o = g_session.options[i];
+				if (o.type != a_type || o.text != a_text) { continue; }
+				if (seen == a_nth) { return i; }
+				++seen;
+			}
+			return -1;
+		}
+
+		// One press: its page built first when the page open now is another. VM or main thread.
+		void PressOne(int a_mod, std::shared_ptr<PressState> a_st, std::size_t a_i, std::function<void()> a_done)
+		{
+			if (!a_st || a_i >= a_st->presses.size() || a_i >= a_st->results.size())
+			{
+				logger::warn("presets: button press {} - no press state for it - skipped", a_i);
+				amf::Call(a_done)();
+				return;
+			}
+			const auto config = ScriptOf(a_mod);
+			if (!config || g_open.load() != a_mod)
+			{
+				logger::warn("presets: button press \"{}\" - the menu is not open any more (its script went away) - not pressed", a_st->presses[a_i].text);
+				amf::Call(a_done)();
+				return;
+			}
+			const PressSpec spec = a_st->presses[a_i];
+			std::string openPage;
+			bool built = false;
+			int pageIndex = -1;
+			bool pageFound = spec.page.empty();
+			{
+				std::scoped_lock lock(g_mutex);
+				openPage = g_session.pageName;
+				built = g_session.page != -2;
+				const auto& pages = g_mods[a_mod]->pages;
+				for (std::size_t i = 0; i < pages.size(); ++i)
+				{
+					if (pages[i] == spec.page)
+					{
+						pageIndex = static_cast<int>(i);
+						pageFound = true;
+						break;
+					}
+				}
+			}
+			if (!pageFound)
+			{
+				logger::warn("presets: button press \"{}\" - page \"{}\" is not in the menu now - skipped, not guessed", spec.text, spec.page);
+				a_st->results[a_i] = kPressNoPage;
+				amf::Call(a_done)();
+				return;
+			}
+			auto press = [a_mod, config, a_st, a_i, spec, a_done]() {
+				const int type = spec.type == "toggle" ? kToggle : kText;
+				const int slot = FindPressSlot(type, spec.text, spec.nth);
+				if (slot < 0)
+				{
+					logger::warn("presets: button press \"{}\" ({} {} on page \"{}\") not found on the page - skipped, not guessed", spec.text, spec.type,
+						spec.nth + 1, spec.page);
+					a_st->results[a_i] = kPressNoRow;
+					amf::Call(a_done)();
+					return;
+				}
+				int flags = 0;
+				{
+					std::scoped_lock lock(g_mutex);
+					flags = g_session.options[slot].flags;
+				}
+				if (flags & (kFlagDisabled | kFlagHidden))
+				{
+					logger::warn("presets: button press \"{}\" is {} on its page now - the player could not press it either - skipped", spec.text,
+						(flags & kFlagHidden) ? "hidden" : "disabled");
+					a_st->results[a_i] = kPressDisabled;
+					amf::Call(a_done)();
+					return;
+				}
+				{
+					std::scoped_lock lock(g_captureMutex);
+					g_replayAnswers.assign(spec.answers.begin(), spec.answers.end());
+				}
+				g_pressReplay = true;
+				const auto started = Clock::now();
+				const bool sent = Call(config, "SelectOption", Args(slot), [a_mod, config, a_st, a_i, spec, started, a_done](const RE::BSScript::Variable&) {
+					std::size_t unused = 0;
+					{
+						std::scoped_lock lock(g_captureMutex);
+						unused = g_replayAnswers.size();
+						g_replayAnswers.clear();
+					}
+					g_pressReplay = false;
+					logger::info("presets: button press \"{}\" finished after {} ms{}", spec.text,
+						std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count(),
+						unused ? std::format(" ({} recorded answer(s) not asked for this time)", unused) : std::string());
+					Rebuild(a_mod, config, a_done);   // the next press may be on a row this one revealed
+				});
+				if (!sent)
+				{
+					g_pressReplay = false;
+					logger::warn("presets: button press \"{}\" - SelectOption could not be sent - not pressed", spec.text);
+					amf::Call(a_done)();
+					return;
+				}
+				// counted as pressed once it is sent: a call that outlives the watchdog has still run, and a press must
+				// never run twice in a save
+				a_st->results[a_i] = kPressed;
+				logger::info("presets: button press \"{}\" sent (slot {}, {} recorded answer(s))", spec.text, slot, spec.answers.size());
+			};
+			if (built && openPage == spec.page)
+			{
+				press();
+				return;
+			}
+			Build(a_mod, config, pageIndex, spec.page, press);
+		}
+
 		// The last op of a drive: close the menu as SkyUI does (OnConfigClose), then report.
 		void EndDrive(std::function<void()> a_report)
 		{
@@ -2556,6 +2787,46 @@ namespace mcmloader::scripts
 			logger::info("Remembered settings: {} restored - {} set, {} already right, {} not found, {} left{}", entry, state->applied, state->same, state->missing, state->left,
 				state->missing + state->left > 0 ? " (options or pages not in the menu now, disabled rows, rows that run something - details at log level debug)" : "");
 			amf::Call(a_done)(state->applied, state->missing);
+		});
+		return true;
+	}
+
+	bool MemoryPress(const std::string& a_key, std::vector<PressSpec> a_presses, std::function<void(std::vector<int>)> a_done)
+	{
+		if (!MemoryIdle()) { return false; }
+		const int mod = ModForKey(a_key);
+		if (mod < 0)
+		{
+			logger::debug("presets: button presses for \"{}\" - the menu is not found in this game", a_key);
+			return false;
+		}
+		g_memoryDriving = true;
+		auto state = std::make_shared<PressState>();
+		state->presses = std::move(a_presses);
+		state->results.assign(state->presses.size(), kPressFailed);
+		std::string entry;
+		{
+			std::scoped_lock lock(g_mutex);
+			entry = g_mods[mod]->entryName;
+		}
+		logger::info("presets: pressing {} button(s) on {}", state->presses.size(), entry);
+		Open(mod, true);
+		for (std::size_t i = 0; i < state->presses.size(); ++i)
+		{
+			Op op{ "", "memory: press " + state->presses[i].text, [mod, state, i](std::function<void()> a_done) { PressOne(mod, state, i, a_done); } };
+			op.timeoutSec = 120;   // a start-up button may run a while; the next press waits for it (or for this long)
+			Enqueue(std::move(op));
+		}
+		EndDrive([state, a_done, entry]() {
+			{
+				std::scoped_lock lock(g_captureMutex);
+				g_replayAnswers.clear();
+			}
+			g_pressReplay = false;
+			const auto count = [&](int a_r) { return std::count(state->results.begin(), state->results.end(), a_r); };
+			logger::info("presets: {} - {} pressed, {} not found (page or row), {} disabled or hidden, {} not sent", entry, count(kPressed),
+				count(kPressNoPage) + count(kPressNoRow), count(kPressDisabled), count(kPressFailed));
+			amf::Call(a_done)(state->results);
 		});
 		return true;
 	}

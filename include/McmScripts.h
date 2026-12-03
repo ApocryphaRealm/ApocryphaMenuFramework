@@ -101,6 +101,21 @@ namespace mcmloader::scripts
 	bool MemorySnapshot(const std::string& a_key, std::function<void(std::vector<MemoryOption>)> a_done);
 	bool MemoryRestore(const std::string& a_key, std::vector<MemoryOption> a_records, std::function<void(int, int)> a_done);
 	bool MemoryIdle();
+	// 2.6.0 PRESETS' BUTTON PRESSES (Presets.h; a modlist author's request: start Frostfall for the players). Opens the menu,
+	// then for each press in order builds its page, finds the row by type, raw label and nth - a row not found is skipped and
+	// logged, never guessed - makes the page's own SelectOption call, answers each question it asks from a_answers in order
+	// (none left: no), and waits until that call has finished (up to 2 minutes) before the next; then closes the menu
+	// (OnConfigClose runs). a_done (on a game thread) gets one PressResult per press. Refuses as MemorySnapshot does.
+	struct PressSpec
+	{
+		std::string page;           // raw page name ("" for a menu with no pages)
+		std::string type;           // text | toggle
+		std::string text;           // raw label
+		int nth = 0;
+		std::vector<bool> answers;  // the recorded answers, in order
+	};
+	enum PressResult : int { kPressed = 0, kPressNoPage = 1, kPressNoRow = 2, kPressDisabled = 3, kPressFailed = 4 };
+	bool MemoryPress(const std::string& a_key, std::vector<PressSpec> a_presses, std::function<void(std::vector<int>)> a_done);
 	// Every script menu found in this game: (key, entry).
 	std::vector<std::pair<std::string, std::string>> MemoryMenus();
 	// 2.3.0: a remembered record's raw page name or option label ("$AC_Toggle") in words, through that menu's own

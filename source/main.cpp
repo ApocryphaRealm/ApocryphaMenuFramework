@@ -121,6 +121,7 @@ namespace
 			rememberedsettings::OnSaveLoaded();  // what the player changed comes back: a save does not hold every setting (a DLL's)
 			break;
 		case SKSE::MessagingInterface::kNewGame:
+			persistence::OnNewGame();  // 2.6.0: a new game starts with no per-save state (presets' button presses not yet made)
 			loadguard::OnGameReady();  // 2.2.0: as kPostLoadGame
 			mcmloader::OnGameLoaded();
 			rememberedsettings::OnNewGame();     // Remembered MCM settings: apply the profile again once the menus appear

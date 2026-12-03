@@ -9,6 +9,7 @@
 // A preset IS a Remembered settings profile, extended (RememberedSettings.h): the same file, the same "menus" block
 // (script menus and MCM Helper save-kept values, one record per setting), plus a "files" list - the values AMF writes into
 // files (INI pages, TOML pages, Prisma MCM Redux, MCM Helper ModSetting values). Keys this version does not know are kept.
+// 2.6.0: an "actions" list - button presses on script menus' pages, pressed again on a load, once per saved game (Action).
 // ============================================================================================
 
 #include <nlohmann/json.hpp>
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdint>
 #include <ctime>
 #include <functional>
 #include <map>
@@ -67,6 +69,23 @@ namespace presetscore
 		std::vector<MenuRecord> settings;
 	};
 
+	// 2.6.0 (a modlist author on Nexus, 2026-12-02: start Frostfall for the players - replay menu ACTIONS, not only values):
+	// one button press on a script menu's page (a text row, or a toggle that is a button - McmScripts.cpp RememberChange),
+	// as the player pressed it. Kept in the preset's own top-level "actions" list, never in "menus": a build before 2.6.0
+	// plays every record in "menus" back as a value, but keeps an unknown top-level key untouched and ignores it, so a
+	// preset holding actions still loads there (presetVersion stays 1 - a higher one would be refused by those builds).
+	struct Action
+	{
+		std::string menu;                 // the menu's import key, "script|<plugin>|<ModName>"
+		std::string entry;                // its AMF entry name, for the lists
+		std::string page;                 // raw page name ("" for a menu with no pages)
+		std::string type = "text";        // text | toggle (SkyUI's option type of the row pressed)
+		std::string text;                 // the row's raw label, as the script added it
+		int nth = 0;                      // which of the rows with that label and type on the page (as a menu record's nth)
+		std::vector<bool> answers;        // the answer given to each confirm box the press raised, in order
+		std::string shown;                // "Page > Label" in words when it was recorded (the list's fallback text only)
+	};
+
 	struct Preset
 	{
 		int version = kVersion;
@@ -75,6 +94,7 @@ namespace presetscore
 		std::string amfVersion;
 		std::map<std::string, MenuPart> menus;   // import key ("script|<plugin>|<ModName>", "mcmhelper|<mod>") -> records
 		std::vector<FilePart> files;
+		std::vector<Action> actions;             // 2.6.0: pressed on a load, in this order, once per saved game
 		json extra = json::object();             // top-level keys this version does not know, written back as they were
 	};
 
@@ -124,6 +144,50 @@ namespace presetscore
 		if (a_r.nth > 0) { out += " (" + std::to_string(a_r.nth + 1) + ")"; }
 		return out;
 	}
+	// What makes two actions the same press: the menu, the page, the row (type, raw label, which of those). The answers are
+	// not part of it - pressing the same button again with another answer replaces the earlier record.
+	inline std::string ActionIdentity(const Action& a_a)
+	{
+		return a_a.menu + "\x1f" + a_a.page + "\x1f" + a_a.type + "\x1f" + a_a.text + "\x1f" + std::to_string(a_a.nth);
+	}
+	// A short stable id for an action (FNV-1a 64 of its identity, hex): the DevBench tool's handle, and with "presetAction."
+	// in front the per-save key that says it was already pressed in this saved game. The same press held by two presets is
+	// the same id, so it still runs once per save.
+	inline std::string ActionId(const Action& a_a)
+	{
+		std::uint64_t h = 1469598103934665603ull;
+		for (const char c : ActionIdentity(a_a))
+		{
+			h ^= static_cast<unsigned char>(c);
+			h *= 1099511628211ull;
+		}
+		char buf[24];
+		std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+		return buf;
+	}
+	inline std::string ActionDoneKey(const Action& a_a) { return "presetAction." + ActionId(a_a); }
+	// How an action is named in the lists: "Frostfall: Overview > Start Frostfall" (a_shown: the row in words now, when the
+	// menu is here to translate it; else the words recorded with it, else the raw text).
+	inline std::string ActionLabel(const Action& a_a, const std::string& a_shown = {})
+	{
+		std::string row = !a_shown.empty() ? a_shown : !a_a.shown.empty() ? a_a.shown : (a_a.page.empty() ? a_a.text : a_a.page + " > " + a_a.text);
+		if (a_a.nth > 0) { row += " (" + std::to_string(a_a.nth + 1) + ")"; }
+		const std::string& menu = a_a.entry.empty() ? a_a.menu : a_a.entry;
+		return menu.empty() ? row : menu + ": " + row;
+	}
+
+	// a_add's actions after a_base's, each press once: one already there keeps its place and takes the newer answers.
+	inline void MergeActions(std::vector<Action>& a_base, const std::vector<Action>& a_add)
+	{
+		for (const Action& a : a_add)
+		{
+			const std::string id = ActionIdentity(a);
+			const auto it = std::find_if(a_base.begin(), a_base.end(), [&](const Action& x) { return ActionIdentity(x) == id; });
+			if (it != a_base.end()) { *it = a; }
+			else { a_base.push_back(a); }
+		}
+	}
+
 	inline std::string ValueIdentity(const Value& a_v) { return detail::Lower(a_v.section) + "\x1f" + detail::Lower(a_v.name); }
 	inline std::string ValueLabel(const Value& a_v) { return a_v.section.empty() ? a_v.name : a_v.section + " > " + a_v.name; }
 
@@ -200,9 +264,33 @@ namespace presetscore
 				a_out.files.push_back(std::move(part));
 			}
 		}
+		if (const auto acts = file.find("actions"); acts != file.end() && acts->is_array())
+		{
+			for (const auto& e : *acts)
+			{
+				if (!e.is_object()) { continue; }
+				Action a;
+				a.menu = detail::Str(e, "menu");
+				a.entry = detail::Str(e, "entry");
+				a.page = detail::Str(e, "page");
+				a.type = detail::Lower(detail::Str(e, "type"));
+				a.text = detail::Str(e, "text");
+				a.nth = detail::Int(e, "nth", 0);
+				a.shown = detail::Str(e, "shown");
+				if (a.type.empty()) { a.type = "text"; }
+				// a press is named by its menu and its row's label; one without them, or of a type that is no button, could
+				// only be guessed at - left out
+				if (a.menu.empty() || a.text.empty() || (a.type != "text" && a.type != "toggle") || a.nth < 0) { continue; }
+				if (const auto ans = e.find("answers"); ans != e.end() && ans->is_array())
+				{
+					for (const auto& v : *ans) { a.answers.push_back(v.is_boolean() ? v.get<bool>() : (v.is_number() && v.get<double>() != 0.0)); }
+				}
+				a_out.actions.push_back(std::move(a));
+			}
+		}
 		for (const auto& [k, v] : file.items())
 		{
-			if (k != "presetVersion" && k != "profile" && k != "saved" && k != "amfVersion" && k != "menus" && k != "files") { a_out.extra[k] = v; }
+			if (k != "presetVersion" && k != "profile" && k != "saved" && k != "amfVersion" && k != "menus" && k != "files" && k != "actions") { a_out.extra[k] = v; }
 		}
 		return true;
 	}
@@ -249,6 +337,19 @@ namespace presetscore
 		return files;
 	}
 
+	inline json ActionsJson(const std::vector<Action>& a_actions)
+	{
+		json list = json::array();
+		for (const Action& a : a_actions)
+		{
+			json e{ { "menu", a.menu }, { "entry", a.entry }, { "page", a.page }, { "type", a.type }, { "text", a.text }, { "nth", a.nth } };
+			e["answers"] = a.answers;
+			if (!a.shown.empty()) { e["shown"] = a.shown; }
+			list.push_back(std::move(e));
+		}
+		return list;
+	}
+
 	inline std::string Write(const Preset& a_p)
 	{
 		json file = a_p.extra.is_object() ? a_p.extra : json::object();
@@ -258,6 +359,9 @@ namespace presetscore
 		if (!a_p.amfVersion.empty()) { file["amfVersion"] = a_p.amfVersion; }
 		file["menus"] = MenusJson(a_p.menus);
 		file["files"] = FilesJson(a_p.files);
+		// written only when there are any, so a preset without presses is the same file it always was
+		if (!a_p.actions.empty()) { file["actions"] = ActionsJson(a_p.actions); }
+		else { file.erase("actions"); }
 		return file.dump(1, '\t');
 	}
 

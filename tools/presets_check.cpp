@@ -202,6 +202,69 @@ int main(int argc, char** argv)
 		Check(once.rows.size() == 1 && once.Differing() == 1, "a setting the preset holds twice is one row");
 	}
 
+	// ---- 2.6.0: button presses (actions)
+	{
+		Preset s = Sample();
+		Action start;
+		start.menu = "script|Frostfall.esp|Frostfall";
+		start.entry = "Frostfall";
+		start.page = "$FrostfallOverview";
+		start.type = "text";
+		start.text = "$FrostfallStart";
+		start.answers = { true };
+		start.shown = "Overview > Start Frostfall";
+		Action second = start;
+		second.nth = 1;
+		second.answers = {};
+		Action toggle = start;
+		toggle.type = "toggle";
+		s.actions = { start, second, toggle };
+		const std::string w = Write(s);
+		const json j = json::parse(w);
+		Check(j.contains("actions") && j["actions"].size() == 3 && j["presetVersion"] == kVersion && kVersion == 1,
+			"actions are written in their own top-level list, and presetVersion stays 1 (a higher one is refused by 2.3.0-2.5.x)");
+		bool menusClean = true;
+		for (const auto& [k, m] : j["menus"].items())
+		{
+			for (const auto& r : m["settings"]) { menusClean = menusClean && r["type"] != "text"; }
+		}
+		Check(menusClean, "  ... never inside \"menus\", which a build before 2.6.0 plays back as values");
+		Check(j["actions"][0]["answers"].is_array() && j["actions"][0]["answers"][0] == true && j["actions"][1]["answers"].empty(),
+			"  ... each with the answers given to its confirm boxes, in order (none: an empty list)");
+		Preset q;
+		Check(Parse(w, q, err) && q.actions.size() == 3 && q.actions[0].page == "$FrostfallOverview" && q.actions[0].text == "$FrostfallStart" &&
+				  q.actions[0].answers == std::vector<bool>{ true } && q.actions[1].nth == 1 && q.actions[2].type == "toggle" && !q.extra.contains("actions"),
+			"actions read back with page, raw label, nth, type and answers - and are not kept a second time as an unknown key");
+		Check(Write(q) == w, "  ... and write back byte for byte");
+		// what a 2.3.0 - 2.5.x reader does with the same file: every key it does not know goes to extra, untouched
+		const json known = json::parse(w);
+		json oldExtra = json::object();
+		for (const auto& [k, v] : known.items())
+		{
+			if (k != "presetVersion" && k != "profile" && k != "saved" && k != "amfVersion" && k != "menus" && k != "files") { oldExtra[k] = v; }
+		}
+		Check(oldExtra.contains("actions") && oldExtra["actions"] == j["actions"], "an older AMF keeps the actions as an unknown key, ignores them and writes them back");
+		Check(Write(Sample()).find("\"actions\"") == std::string::npos, "a preset with no presses has no \"actions\" key - the same file as before 2.6.0");
+		Check(ActionIdentity(start) != ActionIdentity(second) && ActionIdentity(start) != ActionIdentity(toggle), "two rows of the same label are told apart by nth and by type");
+		Action again = start;
+		again.answers = { false };
+		again.entry = "Frostfall (renamed)";
+		Check(ActionId(start) == ActionId(again) && ActionId(start).size() == 16 && ActionDoneKey(start) == "presetAction." + ActionId(start),
+			"an action's id (and its once-per-save key) depends on what is pressed, not on the answers or the entry's name");
+		Check(ActionId(start) != ActionId(second), "  ... and differs for a different row");
+		std::vector<Action> base{ start, toggle };
+		MergeActions(base, { second, again });
+		Check(base.size() == 3 && base[0].answers == std::vector<bool>{ false } && base[2].nth == 1, "merging presses: the same press keeps its place with the newer answers, a new one goes last");
+		Check(ActionLabel(start) == "Frostfall: Overview > Start Frostfall" && ActionLabel(second, "Overview > Start") == "Frostfall: Overview > Start (2)",
+			"an action's name in the lists: entry, then the row in words (and which of the same label)");
+		Preset odd;
+		Check(Parse(R"({"presetVersion":1,"actions":[{"menu":"script|A.esp|A","text":""},{"menu":"","text":"Go"},{"menu":"script|A.esp|A","type":"slider","text":"Go"},{"menu":"script|A.esp|A","text":"Go","answers":[1,0]},7]})", odd, err) &&
+				  odd.actions.size() == 1 && odd.actions[0].type == "text" && odd.actions[0].answers == std::vector<bool>{ true, false },
+			"an action with no label, no menu or a type that is no button is dropped (never guessed); a missing type is a text row; numeric answers read");
+		const Preset sel = Select(s, { "ini|skse/plugins/foo.ini" });
+		Check(sel.actions.size() == 3, "choosing mods for a load keeps the preset's presses (they have their own switch)");
+	}
+
 	// ---- names and the list
 	{
 		std::tm t{};

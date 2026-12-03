@@ -176,6 +176,19 @@ namespace persistence
 		OnLoadGame(name);
 	}
 
+	void OnNewGame()
+	{
+		std::size_t dropped = 0;
+		{
+			std::scoped_lock lock(g_lock);
+			dropped = g_values.size();
+			g_values.clear();
+			g_activeSaveBaseName.clear();
+			g_pendingLoadName.clear();
+		}
+		logger::info("persistence: new game - starting empty ({} value(s) of the game played before dropped)", dropped);
+	}
+
 	void OnLoadGame(std::string_view a_saveName)
 	{
 		const std::string baseName = StripExtension(a_saveName);

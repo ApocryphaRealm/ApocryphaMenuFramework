@@ -17,18 +17,33 @@
 // FLICK pages are drawn by their mods' own code, which keeps their values; AMF has no path to them.
 // ============================================================================================
 
+#include "PresetsCore.h"
+
 #include <string>
+
+// 2.6.0 BUTTON PRESSES (a modlist author on Nexus, 2026-12-02: "start Frostfall automatically for players"). A preset can
+// also hold presses of buttons on script menus' pages (PresetsCore.h Action): a text row, or a toggle that is a button. The
+// player picks them on the save screen - every press made in this session is listed with a switch (off), the presses the
+// preset in use already holds are listed switched on. Loading a preset presses them in order, one call at a time through
+// the script menus' queue (McmScripts.h MemoryPress), answering their questions as recorded, AT MOST ONCE PER SAVED GAME:
+// a press is marked done in the save's own AMF state (Persistence.h, "presetAction.<id>"). A row not found is skipped and
+// logged, never guessed. Shipped (modlist) presets carry them the same way.
 
 namespace presets
 {
+	// Any thread: a button press the player just made on a script menu's page (McmScripts.cpp RememberChange).
+	void NotePress(const presetscore::Action& a_action);
+
 	// Settings > General: the Presets section (render thread).
 	void DrawGeneralSection();
 
 	// The preset in use (the Remembered settings profile in use).
 	std::string InUse();
 
-	// DevBench amf.menu op=presets: do = list | save {name, skip?:[group keys]} | diff {name, shipped?} |
-	// load {keys?:[group keys]} (after diff) | delete {name} | status. save / diff / load start the work and return at once;
-	// status reports the phase, the comparison and the last result. Thread-safe.
+	// DevBench amf.menu op=presets: do = list | save {name, skip?:[group keys], actions?:[action ids]} | diff {name, shipped?} |
+	// load {keys?:[group keys], actions?:bool} (after diff) | delete {name} | presses (this session's presses and the preset
+	// in use's, with their ids) | actions {name, shipped?} (a preset's presses, done in this save or not) | replay {name,
+	// shipped?} (press a preset's buttons now, once per save, values untouched) | status. save / diff / load / replay start
+	// the work and return at once; status reports the phase, the comparison and the last result. Thread-safe.
 	std::string ToolJson(const std::string& a_argsJson);
 }

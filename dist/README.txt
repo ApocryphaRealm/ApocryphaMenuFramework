@@ -1,6 +1,6 @@
 ApocryphaRealm Menu Framework
 =============================
-Version 2.5.0
+Version 2.6.0
 
 An original, GPL-3.0-or-later in-game menu framework (embedding Dear ImGui) - a one-for-one
 replacement for SKSE Menu Framework's consumer surface, plus user-friendly features that do
@@ -87,6 +87,10 @@ reading.
 
 WHAT CHANGED
 ------------
+
+Version 2.6.0
+Presets can hold button presses, so a modlist can start a mod for its players (Frostfall's start was the request). A button you press on the page of a menu written in a mod's script - a mod's Start or Initialize row - is noted with the answer you gave to its confirm box. Settings > General > Presets lists the presses of the session under "Button presses a save takes", each with a switch; loading the preset presses them again, in order and one at a time, answering the same way, once per saved game. A button that is not found on its page is skipped and logged, never guessed. Presets a modlist ships carry them too, and AMF before 2.6.0 still loads such a preset (it ignores the presses).
+A new game no longer starts with the per-save state of the save you played before it.
 
 Version 2.5.0
 A polish pass: no new systems, a long list of rough edges.

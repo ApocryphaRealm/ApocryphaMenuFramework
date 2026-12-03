@@ -5,6 +5,7 @@
 #include "Keyboard.h"
 #include "McmLoader.h"
 #include "McmScripts.h"
+#include "Persistence.h"
 #include "PresetsCore.h"
 #include "PrismaRedux.h"
 #include "RememberedSettings.h"
@@ -99,9 +100,20 @@ namespace presets
 		std::string g_phase;   // what runs now
 		std::string g_last;    // the last result, one line or a few
 
+		// 2.6.0: one of a preset's button presses on the comparison screen. state: 0 will be pressed, 1 already pressed in this
+		// saved game, 2 its menu is not in this game.
+		struct ActionRow
+		{
+			pc::Action action;
+			std::string label;
+			int state = 0;
+		};
+
 		struct Comparison
 		{
 			bool ready = false;
+			bool pressActions = true;          // 2.6.0: the switch over the preset's button presses
+			std::vector<ActionRow> actions;
 			std::string name;
 			bool shipped = false;
 			pc::Preset preset;
@@ -111,6 +123,11 @@ namespace presets
 			std::set<std::string> ticked;   // the groups a load applies
 		};
 		Comparison g_cmp;
+
+		// 2.6.0: the button presses made in this session (McmScripts.cpp RememberChange -> NotePress), oldest first, each
+		// press once (pressed again: the newer answers).
+		std::mutex g_pressLock;
+		std::vector<pc::Action> g_presses;
 
 		bool Busy()
 		{
@@ -182,6 +199,82 @@ namespace presets
 				for (const auto& r : part.settings) { snap.records.push_back(FromCore(r)); }
 				out[key] = std::move(snap);
 			}
+			return out;
+		}
+
+		// ------------------------------------------------------------------------------------------- 2.6.0 button presses
+
+		// The script menus found in this game now (their import keys).
+		std::set<std::string> ScriptMenusHere()
+		{
+			std::set<std::string> out;
+			for (const auto& [key, entry] : mcmloader::scripts::MemoryMenus()) { out.insert(key); }
+			return out;
+		}
+
+		// An action's name in the lists, its row in words through its menu's own translations while the menu is here.
+		std::string ActionShown(const pc::Action& a_a, bool a_menuHere)
+		{
+			std::string label = pc::ActionLabel(a_a);
+			if (a_menuHere)
+			{
+				const std::string row = mcmloader::scripts::MemoryLabel(a_a.menu, a_a.text);
+				const std::string page = a_a.page.empty() ? std::string() : mcmloader::scripts::MemoryLabel(a_a.menu, a_a.page);
+				label = pc::ActionLabel(a_a, page.empty() ? row : page + " > " + row);
+			}
+			if (!a_a.answers.empty())
+			{
+				std::string said;
+				for (std::size_t i = 0; i < a_a.answers.size(); ++i)
+				{
+					said += (i ? ", " : "") + std::string(a_a.answers[i] ? TR("AMF_SetPresetYes", "yes") : TR("AMF_SetPresetNo", "no"));
+				}
+				char buf[256];
+				std::snprintf(buf, sizeof(buf), TR("AMF_SetPresetActionAnswers", "answers %s"), said.c_str());
+				label += std::string(" (") + buf + ")";
+			}
+			return label;
+		}
+
+		bool PressedInThisSave(const pc::Action& a_a) { return persistence::GetValue(pc::ActionDoneKey(a_a), {}) == "1"; }
+
+		bool ReadPreset(const std::string& a_name, bool a_shipped, pc::Preset& a_out, std::string& a_error);
+
+		// What the save screen offers: the presses the preset in use holds (on by default - saving over it keeps them), then
+		// this session's presses not among them (off by default: a press goes into a preset only when the player says so).
+		struct Saveable
+		{
+			pc::Action action;
+			bool held = false;
+		};
+		std::vector<Saveable> SaveableActions()
+		{
+			std::vector<Saveable> out;
+			pc::Preset inUse;
+			std::string error;
+			if (ReadPreset(rs::ActiveProfile(), false, inUse, error))
+			{
+				for (const auto& a : inUse.actions) { out.push_back({ a, true }); }
+			}
+			std::vector<pc::Action> session;
+			{
+				std::scoped_lock l(g_pressLock);
+				session = g_presses;
+			}
+			for (const auto& a : session)
+			{
+				const std::string id = pc::ActionIdentity(a);
+				const auto it = std::find_if(out.begin(), out.end(), [&](const Saveable& x) { return pc::ActionIdentity(x.action) == id; });
+				if (it != out.end()) { it->action = a; }   // pressed again in this session: the newer answers
+				else { out.push_back({ a, false }); }
+			}
+			return out;
+		}
+
+		std::set<std::string> DefaultActionIds(const std::vector<Saveable>& a_list)
+		{
+			std::set<std::string> out;
+			for (const auto& s : a_list) { if (s.held) { out.insert(pc::ActionId(s.action)); } }
 			return out;
 		}
 
@@ -362,6 +455,11 @@ namespace presets
 			for (const auto& [k, m] : a_p.menus) { settings += static_cast<int>(m.settings.size()); }
 			std::string line = Fmt(TR("AMF_SetPresetSaved", "Saved \"%s\": %d settings from %d mods. It is the preset in use now."), a_name.c_str(), settings,
 				static_cast<int>(pc::Groups(a_p).size()));
+			if (!a_p.actions.empty())
+			{
+				line += "\n" + Fmt(TR("AMF_SetPresetSavedActions", "It holds %d button presses, pressed once per saved game when it is loaded."),
+					static_cast<int>(a_p.actions.size()));
+			}
 			if (!a_liveRead)
 			{
 				line += "\n" + std::string(TR("AMF_SetPresetNotLive", "Script menus were not read now (no game loaded, an MCM page open, or a backup running): what was remembered of them went in."));
@@ -377,18 +475,29 @@ namespace presets
 				End(Fmt(TR("AMF_SetPresetWriteFailed", "\"%s\" could not be written - see the log."), a_name.c_str()));
 				return;
 			}
-			logger::info("presets: saved \"{}\" - {} file part(s), {} menu(s), live read {}", a_name, a_p.files.size(), a_p.menus.size(), a_liveRead);
+			logger::info("presets: saved \"{}\" - {} file part(s), {} menu(s), {} button press(es), live read {}", a_name, a_p.files.size(), a_p.menus.size(),
+				a_p.actions.size(), a_liveRead);
 			End(SaveResult(a_name, a_p, a_liveRead));
 		}
 
-		bool StartSave(const std::string& a_rawName, const std::set<std::string>& a_skip)
+		// a_actions: the ids (pc::ActionId) of the button presses the preset takes, from SaveableActions().
+		bool StartSave(const std::string& a_rawName, const std::set<std::string>& a_skip, const std::set<std::string>& a_actions)
 		{
 			const std::string name = rs::SafeProfileName(a_rawName);
+			const auto saveable = SaveableActions();   // read before Begin: it reads the preset in use's file
 			if (!Begin(TR("AMF_SetPresetSaving", "Saving..."))) { return false; }
 			pc::Preset p;
 			p.profile = name;
 			p.saved = pc::SavedStamp(LocalNow());
 			p.amfVersion = AmfVersion();
+			for (const auto& sv : saveable)
+			{
+				if (a_actions.contains(pc::ActionId(sv.action)))
+				{
+					p.actions.push_back(sv.action);
+					logger::debug("presets: \"{}\" takes the button press {}", name, pc::ActionLabel(sv.action));
+				}
+			}
 			const auto sources = FileSources();
 			p.files = ReadSources(sources, [&](const Source& s) { return s.shown && !a_skip.contains(s.key); });
 			// the menus: what the preset in use remembers, with a live read of those found in this game on top
@@ -424,6 +533,15 @@ namespace presets
 		void FinishCompare(Comparison a_c)
 		{
 			a_c.diff = pc::Compare(a_c.preset, a_c.current, a_c.installed, RowLabel);
+			const auto here = ScriptMenusHere();
+			for (const auto& a : a_c.preset.actions)
+			{
+				const bool menuHere = here.contains(a.menu);
+				const int state = !menuHere ? 2 : PressedInThisSave(a) ? 1 : 0;
+				a_c.actions.push_back({ a, ActionShown(a, menuHere), state });
+				logger::debug("presets: \"{}\" holds the button press {} - {}", a_c.name, pc::ActionLabel(a),
+					state == 0 ? "would be pressed" : state == 1 ? "already pressed in this save" : "its menu is not in this game");
+			}
 			for (const auto& g : pc::Groups(a_c.preset))
 			{
 				if (a_c.installed.contains(g.key)) { a_c.ticked.insert(g.key); }
@@ -537,7 +655,22 @@ namespace presets
 			std::vector<pc::FilePart> helperParts;
 			std::size_t nextHelper = 0;
 			std::string menusNote;
+			// 2.6.0 button presses
+			bool onlyActions = false;          // DevBench replay: the presses alone, no values, no backup
+			bool pressActions = true;
+			std::vector<pc::Action> actions;
+			std::size_t nextAction = 0;
+			int pressed = 0, alreadyPressed = 0, pressSkipped = 0, pressNoMenu = 0, pressNotSent = 0;
+			std::string actionsNote;
 		};
+
+		std::string ActionsLine(const LoadRun& a_run)
+		{
+			std::string line = Fmt(TR("AMF_SetPresetActionsResult", "Button presses: %d pressed, %d already pressed in this save, %d skipped (not found or disabled - see the log), %d menus not in this game."),
+				a_run.pressed, a_run.alreadyPressed, a_run.pressSkipped + a_run.pressNotSent, a_run.pressNoMenu);
+			if (!a_run.actionsNote.empty()) { line += "\n" + a_run.actionsNote; }
+			return line;
+		}
 
 		void ApplyFilePart(const pc::FilePart& a_want, const pc::FilePart* a_now, LoadRun& a_run)
 		{
@@ -587,6 +720,17 @@ namespace presets
 				End({});
 				return;
 			}
+			const bool anyActions = a_run->pressActions && !a_run->actions.empty();
+			if (anyActions)
+			{
+				logger::info("presets: \"{}\" button presses - {} pressed, {} already pressed in this save, {} skipped (not found or disabled), {} not sent, {} menu(s) not in this game",
+					a_run->name, a_run->pressed, a_run->alreadyPressed, a_run->pressSkipped, a_run->pressNotSent, a_run->pressNoMenu);
+			}
+			if (a_run->onlyActions)
+			{
+				End(Fmt(TR("AMF_SetPresetReplayed", "Pressed the buttons of \"%s\"."), a_run->name.c_str()) + "\n" + ActionsLine(*a_run));
+				return;
+			}
 			std::string skipped;
 			for (std::size_t i = 0; i < a_run->skipped.size() && i < 20; ++i) { skipped += (i ? ", " : "") + a_run->skipped[i]; }
 			std::string line = Fmt(TR("AMF_SetPresetLoaded", "Loaded \"%s\": %d settings set, %d already the same, %d not found, %d not written."),
@@ -596,6 +740,7 @@ namespace presets
 				line += "\n" + Fmt(TR("AMF_SetPresetSkipped", "Skipped - not installed (%d): %s"), static_cast<int>(a_run->skipped.size()), skipped.c_str());
 			}
 			if (!a_run->menusNote.empty()) { line += "\n" + a_run->menusNote; }
+			if (anyActions) { line += "\n" + ActionsLine(*a_run); }
 			for (std::size_t i = 0; i < a_run->errors.size() && i < 5; ++i) { line += "\n" + a_run->errors[i]; }
 			line += "\n" + Fmt(TR("AMF_SetPresetBackedUpAs", "Your values from before are kept as the preset \"%s\"."), a_run->backup.c_str());
 			logger::info("presets: loaded \"{}\"{} - {} set, {} same, {} not found, {} failed, {} skipped; backup \"{}\"", a_run->name,
@@ -605,6 +750,111 @@ namespace presets
 				g_cmp = Comparison{};   // the values changed: compare again to see them
 			}
 			End(line);
+		}
+
+		// 2.6.0: the preset's button presses, after its values (a press may need a setting it holds), in order: each run of
+		// presses on one menu in one visit (open, press, press, close), the next visit when it has closed. A press already
+		// made in this saved game is not made again; one whose menu is not here is skipped. A menu busy with something
+		// else (an MCM page open, a remembered-settings pass) is asked again once a second for a minute.
+		constexpr int kPressWaitSeconds = 60;
+		void ActionsStep(std::shared_ptr<LoadRun> a_run);
+
+		void PressBatch(std::shared_ptr<LoadRun> a_run, std::string a_menu, std::vector<pc::Action> a_batch, int a_attempt)
+		{
+			if (!a_run)   // never null (make_shared in StartLoad / StartReplay); if it were, end the job so the page is not left busy
+			{
+				logger::warn("presets: the load run was null - the button presses were ended");
+				End({});
+				return;
+			}
+			std::vector<mcmloader::scripts::PressSpec> specs;
+			for (const auto& a : a_batch) { specs.push_back({ a.page, a.type, a.text, a.nth, a.answers }); }
+			const bool started = mcmloader::scripts::MemoryPress(a_menu, std::move(specs), [a_run, a_batch](std::vector<int> a_results) {
+				for (std::size_t i = 0; i < a_batch.size(); ++i)
+				{
+					const int r = i < a_results.size() ? a_results[i] : mcmloader::scripts::kPressFailed;
+					if (r == mcmloader::scripts::kPressed)
+					{
+						++a_run->pressed;
+						persistence::SetValue(pc::ActionDoneKey(a_batch[i]), "1");   // once per saved game: kept in this save's AMF state
+						logger::info("presets: pressed {} - marked done for this saved game", pc::ActionLabel(a_batch[i]));
+					}
+					else if (r == mcmloader::scripts::kPressFailed)
+					{
+						++a_run->pressNotSent;
+						logger::warn("presets: {} was not pressed (the call could not be sent) - it is not marked done", pc::ActionLabel(a_batch[i]));
+					}
+					else
+					{
+						++a_run->pressSkipped;
+						logger::warn("presets: {} was skipped ({}) - not pressed, not marked done", pc::ActionLabel(a_batch[i]),
+							r == mcmloader::scripts::kPressNoPage ? "its page is not in the menu" : r == mcmloader::scripts::kPressNoRow ? "its row is not on the page" : "disabled or hidden now");
+					}
+				}
+				ActionsStep(a_run);
+			});
+			if (started) { return; }
+			if (a_attempt == 0)
+			{
+				logger::info("presets: the script menus are busy - waiting up to {} s to press {} button(s)", kPressWaitSeconds, a_batch.size());
+			}
+			if (a_attempt >= kPressWaitSeconds)
+			{
+				a_run->pressNotSent += static_cast<int>(a_batch.size());
+				a_run->actionsNote = TR("AMF_SetPresetActionsWait", "Some buttons were not pressed: a script menu stayed busy for a minute - close the MCM page that is open, then load again.");
+				logger::warn("presets: the script menus stayed busy for {} s - {} button press(es) not made (not marked done)", kPressWaitSeconds, a_batch.size());
+				ActionsStep(a_run);
+				return;
+			}
+			std::thread([a_run, menu = std::move(a_menu), batch = std::move(a_batch), a_attempt]() mutable {
+				std::this_thread::sleep_for(std::chrono::seconds(1));
+				PressBatch(std::move(a_run), std::move(menu), std::move(batch), a_attempt + 1);
+			}).detach();
+		}
+
+		void FinishLoad(const std::shared_ptr<LoadRun>& a_run);
+
+		void ActionsStep(std::shared_ptr<LoadRun> a_run)
+		{
+			if (!a_run)   // never null (make_shared in StartLoad / StartReplay); if it were, end the job so the page is not left busy
+			{
+				logger::warn("presets: the load run was null - the load was ended");
+				End({});
+				return;
+			}
+			if (!a_run->pressActions || a_run->nextAction >= a_run->actions.size())
+			{
+				FinishLoad(a_run);
+				return;
+			}
+			const auto here = ScriptMenusHere();
+			const std::string menu = a_run->actions[a_run->nextAction].menu;
+			std::vector<pc::Action> batch;
+			while (a_run->nextAction < a_run->actions.size() && a_run->actions[a_run->nextAction].menu == menu)
+			{
+				const pc::Action& a = a_run->actions[a_run->nextAction++];
+				if (PressedInThisSave(a))
+				{
+					++a_run->alreadyPressed;
+					logger::info("presets: {} - already pressed in this saved game, not pressed again", pc::ActionLabel(a));
+				}
+				else if (!here.contains(menu))
+				{
+					++a_run->pressNoMenu;
+					logger::info("presets: {} - its menu is not in this game - skipped", pc::ActionLabel(a));
+				}
+				else { batch.push_back(a); }
+			}
+			if (batch.empty())
+			{
+				ActionsStep(a_run);
+				return;
+			}
+			{
+				std::scoped_lock l(g_lock);
+				g_phase = TR("AMF_SetPresetPressing", "Pressing buttons...");
+			}
+			PressBatch(a_run, menu, std::move(batch), 0);
 		}
 
 		void ApplyMenusStep(const std::shared_ptr<LoadRun>& a_run)
@@ -617,7 +867,7 @@ namespace presets
 			}
 			if (a_run->selected.menus.empty())
 			{
-				FinishLoad(a_run);
+				ActionsStep(a_run);
 				return;
 			}
 			auto menus = FromCore(a_run->selected.menus);
@@ -625,12 +875,12 @@ namespace presets
 				a_run->set += a_set;
 				a_run->notFound += a_missing;
 				rs::MergeIntoActive(menus);   // the game's values now: into the new-game record (never into a preset)
-				FinishLoad(a_run);
+				ActionsStep(a_run);
 			});
 			if (!started)
 			{
 				a_run->menusNote = TR("AMF_SetPresetMenusWait", "Script menus were not set: close the MCM page that is open, or wait for the backup or restore that is running, then load again.");
-				FinishLoad(a_run);
+				ActionsStep(a_run);
 			}
 		}
 
@@ -657,11 +907,12 @@ namespace presets
 			});
 		}
 
-		bool StartLoad(const std::set<std::string>& a_keys, std::string& a_error)
+		bool StartLoad(const std::set<std::string>& a_keys, std::string& a_error, int a_pressActions = -1)
 		{
 			Comparison c;
 			{
 				std::scoped_lock l(g_lock);
+				if (a_pressActions >= 0) { g_cmp.pressActions = a_pressActions != 0; }
 				c = g_cmp;
 			}
 			if (!c.ready) { a_error = "compare first (do=diff)"; return false; }
@@ -674,6 +925,9 @@ namespace presets
 			run->shipped = c.shipped;
 			run->selected = pc::Select(c.preset, keys);
 			if (keys.empty()) { run->selected = pc::Preset{}; }
+			// 2.6.0: the button presses have their own switch on the comparison screen, whichever mods are switched on
+			run->actions = c.preset.actions;
+			run->pressActions = c.pressActions;
 			for (const auto& [group, entry] : c.diff.notInstalled) { run->skipped.push_back(entry); }
 
 			// 1. the backup: the ticked mods' values now (files read again; script menus as the comparison read them)
@@ -723,6 +977,24 @@ namespace presets
 			return true;
 		}
 
+		// DevBench replay: a preset's button presses alone, now - the values are not touched and no backup is taken.
+		bool StartReplay(const std::string& a_name, bool a_shipped, std::string& a_error)
+		{
+			pc::Preset p;
+			const std::string name = rs::SafeProfileName(a_name);
+			if (!ReadPreset(name, a_shipped, p, a_error)) { return false; }
+			if (p.actions.empty()) { a_error = "the preset holds no button presses"; return false; }
+			if (!Begin(TR("AMF_SetPresetPressing", "Pressing buttons..."))) { a_error = "busy"; return false; }
+			auto run = std::make_shared<LoadRun>();
+			run->name = name;
+			run->shipped = a_shipped;
+			run->onlyActions = true;
+			run->actions = p.actions;
+			logger::info("presets: replaying the {} button press(es) of \"{}\"{}", p.actions.size(), name, a_shipped ? " (shipped)" : "");
+			ActionsStep(run);
+			return true;
+		}
+
 		bool Delete(const std::string& a_name, std::string& a_error)
 		{
 			if (Busy()) { a_error = "busy"; return false; }
@@ -743,6 +1015,33 @@ namespace presets
 		char g_newName[64] = {};
 		bool g_confirmDelete = false;
 		std::set<std::string> g_skip;    // groups left out of Save
+		std::map<std::string, bool> g_actionPick;   // 2.6.0: action id -> switched on for Save (absent: its default)
+
+		// render thread: the save screen's list of presses, read again every 2 s (it reads the preset in use's file)
+		struct ShownPress
+		{
+			pc::Action action;
+			bool held = false;
+			std::string label;
+		};
+		const std::vector<ShownPress>& SaveablePresses(bool a_now = false)
+		{
+			static std::vector<ShownPress> s_list;
+			static double s_at = -10.0;
+			if (a_now || ImGui::GetTime() - s_at > 2.0)
+			{
+				s_list.clear();
+				const auto here = ScriptMenusHere();
+				for (const auto& sv : SaveableActions()) { s_list.push_back({ sv.action, sv.held, ActionShown(sv.action, here.contains(sv.action.menu)) }); }
+				s_at = ImGui::GetTime();
+			}
+			return s_list;
+		}
+		bool ActionPicked(const ShownPress& a_p)
+		{
+			const auto it = g_actionPick.find(pc::ActionId(a_p.action));
+			return it != g_actionPick.end() ? it->second : a_p.held;
+		}
 
 		const char* ValueShown(const pc::DiffRow& a_r)
 		{
@@ -752,6 +1051,22 @@ namespace presets
 	}
 
 	std::string InUse() { return rs::ActiveProfile(); }
+
+	void NotePress(const pc::Action& a_action)
+	{
+		if (a_action.menu.empty() || a_action.text.empty())
+		{
+			logger::debug("presets: a button press with no menu or no label - not listed");
+			return;
+		}
+		std::scoped_lock l(g_pressLock);
+		const std::string id = pc::ActionIdentity(a_action);
+		std::erase_if(g_presses, [&](const pc::Action& x) { return pc::ActionIdentity(x) == id; });
+		g_presses.push_back(a_action);   // pressed again: moves last, with the newer answers
+		constexpr std::size_t kMax = 200;   // a session's list stays readable; the oldest go first
+		if (g_presses.size() > kMax) { g_presses.erase(g_presses.begin(), g_presses.begin() + static_cast<std::ptrdiff_t>(g_presses.size() - kMax)); }
+		logger::debug("presets: {} button press(es) listed for the save screen this session", g_presses.size());
+	}
 
 	void DrawGeneralSection()
 	{
@@ -872,7 +1187,13 @@ namespace presets
 		if (!named) { ImGui::BeginDisabled(); }
 		if (ImGui::Button(icons::Label(icons::kSave, TR("AMF_SetPresetSave", "Save current as")).c_str()))
 		{
-			if (StartSave(g_newName, g_skip)) { g_newName[0] = '\0'; }
+			std::set<std::string> ids;
+			for (const auto& a : SaveablePresses(true)) { if (ActionPicked(a)) { ids.insert(pc::ActionId(a.action)); } }
+			if (StartSave(g_newName, g_skip, ids))
+			{
+				g_newName[0] = '\0';
+				g_actionPick.clear();   // the saved preset is the one in use: its presses are now the ones held (on)
+			}
 			s_listedAt = -10.0;
 			g_pick.name.clear();   // the saved preset is the one in use
 		}
@@ -921,6 +1242,34 @@ namespace presets
 			{
 				const auto it = imported.find(key);
 				if (it == imported.end() || it->second) { s_saveable.emplace_back(key, entry); }
+			}
+		}
+
+		// 2.6.0: which button presses a save takes - this session's (off) and the preset in use's (on)
+		{
+			const auto& actions = SaveablePresses();
+			int on = 0;
+			for (const auto& a : actions) { on += ActionPicked(a) ? 1 : 0; }
+			char head[160];
+			std::snprintf(head, sizeof(head), TR("AMF_SetPresetSaveActions", "Button presses a save takes (%d of %d)"), on, static_cast<int>(actions.size()));
+			if (ImGui::CollapsingHeader((std::string(head) + "###presetsaveactions").c_str()))
+			{
+				widgets::HelpPara(TR("AMF_SetPresetActionsHelp", "Buttons pressed on a script menu's page in this session (Start, Initialize, ...) can go into a preset: "
+					"loading it presses them again, in order and with the same answers to any question they ask, once per saved game. Presses the preset in use "
+					"already holds start switched on."));
+				if (actions.empty()) { ImGui::TextDisabled("%s", TR("AMF_SetPresetActionsNone", "No buttons pressed on a script menu's page in this session yet.")); }
+				for (const auto& a : actions)
+				{
+					const std::string id = pc::ActionId(a.action);
+					ImGui::PushID(id.c_str());
+					bool pickedOn = ActionPicked(a);
+					if (widgets::Toggle(a.label.c_str(), &pickedOn))
+					{
+						g_actionPick[id] = pickedOn;
+						logger::debug("presets: the button press {} is {} for the next save", pc::ActionLabel(a.action), pickedOn ? "switched on" : "switched off");
+					}
+					ImGui::PopID();
+				}
 			}
 		}
 		if (busy) { ImGui::EndDisabled(); }
@@ -992,6 +1341,28 @@ namespace presets
 				}
 				ImGui::PopID();
 			}
+			if (!cmp.actions.empty())
+			{
+				char head[160];
+				std::snprintf(head, sizeof(head), TR("AMF_SetPresetActionsLoad", "Press the buttons this preset holds (%d)"), static_cast<int>(cmp.actions.size()));
+				bool press = cmp.pressActions;
+				if (widgets::Toggle((std::string(head) + "###presetpressactions").c_str(), &press))
+				{
+					std::scoped_lock l(g_lock);
+					g_cmp.pressActions = press;
+				}
+				ImGui::Indent();
+				for (const auto& r : cmp.actions)
+				{
+					const char* state = r.state == 0 ? TR("AMF_SetPresetActionWill", "will be pressed") : r.state == 1 ? TR("AMF_SetPresetActionDone", "already pressed in this save")
+						: TR("AMF_SetPresetActionNoMenu", "menu not in this game");
+					ImGui::PushTextWrapPos(0.0f);
+					if (r.state == 0 && press) { ImGui::Text("%s - %s", r.label.c_str(), state); }
+					else { ImGui::TextDisabled("%s - %s", r.label.c_str(), state); }
+					ImGui::PopTextWrapPos();
+				}
+				ImGui::Unindent();
+			}
 			if (!cmp.diff.notInstalled.empty())
 			{
 				std::string names;
@@ -1051,7 +1422,11 @@ namespace presets
 		if (what == "save")
 		{
 			if (str("name").empty()) { return R"({"ok":false,"op":"presets","error":"save needs a name"})"; }
-			out["ok"] = out["started"] = StartSave(str("name"), keys("skip"));
+			// 2.6.0: actions = the ids of the presses to take (do=presses lists them); absent: the presses the preset in use holds
+			const bool named = args.is_object() && args.contains("actions") && args["actions"].is_array();
+			const std::set<std::string> ids = named ? keys("actions") : DefaultActionIds(SaveableActions());
+			out["ok"] = out["started"] = StartSave(str("name"), keys("skip"), ids);
+			out["actions"] = std::vector<std::string>(ids.begin(), ids.end());
 			return out.dump();
 		}
 		if (what == "diff")
@@ -1065,7 +1440,8 @@ namespace presets
 		if (what == "load")
 		{
 			std::string error;
-			out["ok"] = out["started"] = StartLoad(keys("keys"), error);
+			const int press = args.is_object() && args.contains("actions") && args["actions"].is_boolean() ? (args["actions"].get<bool>() ? 1 : 0) : -1;
+			out["ok"] = out["started"] = StartLoad(keys("keys"), error, press);
 			if (!error.empty()) { out["error"] = error; }
 			return out.dump();
 		}
@@ -1076,7 +1452,51 @@ namespace presets
 			if (!error.empty()) { out["error"] = error; }
 			return out.dump();
 		}
-		if (what != "status") { return R"({"ok":false,"op":"presets","error":"do = list | save {name, skip} | diff {name, shipped} | load {keys} | delete {name} | status"})"; }
+		const bool shippedArg = args.is_object() && args.contains("shipped") && args["shipped"].is_boolean() && args["shipped"].get<bool>();
+		auto actionJson = [](const pc::Action& a_a, bool a_menuHere) {
+			return json{ { "id", pc::ActionId(a_a) }, { "label", pc::ActionLabel(a_a) }, { "shown", ActionShown(a_a, a_menuHere) }, { "menu", a_a.menu },
+				{ "entry", a_a.entry }, { "page", a_a.page }, { "type", a_a.type }, { "text", a_a.text }, { "nth", a_a.nth }, { "answers", a_a.answers },
+				{ "menuHere", a_menuHere }, { "pressedInThisSave", PressedInThisSave(a_a) } };
+		};
+		if (what == "presses")
+		{
+			const auto here = ScriptMenusHere();
+			json list = json::array();
+			for (const auto& sv : SaveableActions())
+			{
+				json j = actionJson(sv.action, here.contains(sv.action.menu));
+				j["heldByPresetInUse"] = sv.held;
+				j["savedByDefault"] = sv.held;
+				list.push_back(std::move(j));
+			}
+			out["presses"] = list;
+			out["inUse"] = rs::ActiveProfile();
+			return out.dump();
+		}
+		if (what == "actions")
+		{
+			pc::Preset p;
+			std::string error;
+			if (!ReadPreset(rs::SafeProfileName(str("name")), shippedArg, p, error)) { return json{ { "ok", false }, { "op", "presets" }, { "error", error } }.dump(); }
+			const auto here = ScriptMenusHere();
+			json list = json::array();
+			for (const auto& a : p.actions) { list.push_back(actionJson(a, here.contains(a.menu))); }
+			out["name"] = p.profile.empty() ? str("name") : p.profile;
+			out["shipped"] = shippedArg;
+			out["actions"] = list;
+			return out.dump();
+		}
+		if (what == "replay")
+		{
+			std::string error;
+			out["ok"] = out["started"] = StartReplay(str("name"), shippedArg, error);
+			if (!error.empty()) { out["error"] = error; }
+			return out.dump();
+		}
+		if (what != "status")
+		{
+			return R"({"ok":false,"op":"presets","error":"do = list | save {name, skip, actions} | diff {name, shipped} | load {keys, actions} | delete {name} | presses | actions {name, shipped} | replay {name, shipped} | status"})";
+		}
 
 		Comparison cmp;
 		{
@@ -1106,6 +1526,13 @@ namespace presets
 		json groups = json::array();
 		for (const auto& g : pc::Groups(cmp.preset)) { groups.push_back({ { "key", g.key }, { "entry", g.entry }, { "kind", g.kind }, { "settings", g.settings } }); }
 		c["groups"] = groups;
+		c["pressActions"] = cmp.pressActions;
+		json acts = json::array();
+		for (const auto& r : cmp.actions)
+		{
+			acts.push_back({ { "id", pc::ActionId(r.action) }, { "label", r.label }, { "state", r.state == 0 ? "will be pressed" : r.state == 1 ? "already pressed in this save" : "menu not in this game" } });
+		}
+		c["actions"] = acts;
 		out["compare"] = c;
 		return out.dump();
 	}

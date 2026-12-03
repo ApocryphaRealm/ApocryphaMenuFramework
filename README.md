@@ -71,6 +71,11 @@ Licence: GPL-3.0-or-later (see `LICENSE` and `NOTICE.md`). Not a fork: contains 
   `Data\SKSE\Plugins\ApocryphaMenuFramework\RememberedSettings\<name>.json` - a preset changes only when you save it (what a new game sets again is kept apart, in `RememberedSettings.json`);
   a modlist can ship read-only presets in `Data\SKSE\Plugins\ApocryphaMenuFramework\Presets\`. FLICK pages keep their
   own values and are not in presets.
+  **Button presses** (2.6.0): a preset can also hold buttons pressed on a SkyUI script menu's page (a mod's "Start" or
+  "Initialize" row, with the answer given to its confirm box). Every press made in the session is listed on the save
+  screen with a switch; loading the preset presses them again in order, one at a time, answering as recorded - once per
+  saved game (marked in that save's `<save>.amf-state.ini`). A row that is not found is skipped and logged, never
+  guessed. They are kept in the preset's own `"actions"` list, which AMF before 2.6.0 ignores.
 - **Nothing while loading.** Until the main menu has opened, and while any loading screen is up, AMF does not open, takes
   no input and queues no SKSE task; if it is open when a load starts, it closes.
 - **Converted menus.** Mod Function Menu entries run in AMF itself (Settings -> Converted menus -> MFM):
