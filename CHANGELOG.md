@@ -21,6 +21,11 @@ Written as changes happen, not reconstructed afterwards (rule 61). Each version 
 >   through `rules-version.ps1 -Action bump`, both of which take their arithmetic from that same
 >   tool. A number typed by hand is wrong until the tool agrees.
 
+## 2.6.1 - 2026-12-06 - untested
+
+### Fixed
+- Presets keep button presses in the order they were pressed: a press the preset in use already held, pressed again this session, now moves to where it was pressed again instead of keeping its old place, so loading the preset presses everything in the order it was made
+
 ## 2.6.0 - 2026-12-02 - working
 
 ### Added

@@ -240,8 +240,10 @@ namespace presets
 
 		bool ReadPreset(const std::string& a_name, bool a_shipped, pc::Preset& a_out, std::string& a_error);
 
-		// What the save screen offers: the presses the preset in use holds (on by default - saving over it keeps them), then
-		// this session's presses not among them (off by default: a press goes into a preset only when the player says so).
+		// What the save screen offers, in the order the buttons were pressed - the order a load presses them in: the presses the
+		// preset in use holds (on by default - saving over it keeps them) that were not pressed again in this session, then this
+		// session's presses, oldest first. A held press pressed again moves to where it was pressed again, with the newer
+		// answers, and stays on; a press new in this session is off by default (it goes into a preset only when the player says so).
 		struct Saveable
 		{
 			pc::Action action;
@@ -252,22 +254,27 @@ namespace presets
 			std::vector<Saveable> out;
 			pc::Preset inUse;
 			std::string error;
-			if (ReadPreset(rs::ActiveProfile(), false, inUse, error))
-			{
-				for (const auto& a : inUse.actions) { out.push_back({ a, true }); }
-			}
+			const bool haveInUse = ReadPreset(rs::ActiveProfile(), false, inUse, error);
 			std::vector<pc::Action> session;
 			{
 				std::scoped_lock l(g_pressLock);
 				session = g_presses;
 			}
-			for (const auto& a : session)
+			std::set<std::string> held;
+			std::set<std::string> pressedNow;
+			if (haveInUse)
 			{
-				const std::string id = pc::ActionIdentity(a);
-				const auto it = std::find_if(out.begin(), out.end(), [&](const Saveable& x) { return pc::ActionIdentity(x.action) == id; });
-				if (it != out.end()) { it->action = a; }   // pressed again in this session: the newer answers
-				else { out.push_back({ a, false }); }
+				for (const auto& a : inUse.actions) { held.insert(pc::ActionIdentity(a)); }
 			}
+			for (const auto& a : session) { pressedNow.insert(pc::ActionIdentity(a)); }
+			if (haveInUse)
+			{
+				for (const auto& a : inUse.actions)
+				{
+					if (!pressedNow.contains(pc::ActionIdentity(a))) { out.push_back({ a, true }); }
+				}
+			}
+			for (const auto& a : session) { out.push_back({ a, held.contains(pc::ActionIdentity(a)) }); }
 			return out;
 		}
 
