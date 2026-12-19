@@ -88,6 +88,11 @@ reading.
 WHAT CHANGED
 ------------
 
+Version 2.6.2
+On the on-screen keyboard over one of the game's own text boxes, one D-pad press moves one key. The highlight used to keep running for up to eight seconds after the button was let go.
+Mods that SKSE-Bridge loads from SKSE\Plugins\Legacy can find the framework under the name SKSEMenuFramework. Not tested in game.
+The installer pre-selects the build for your game version.
+
 Version 2.6.1
 Presets keep button presses in the order you made them: a press the preset already held, pressed again this session, moves to where you pressed it again instead of keeping its old place, so loading the preset presses everything in the order it was made.
 
