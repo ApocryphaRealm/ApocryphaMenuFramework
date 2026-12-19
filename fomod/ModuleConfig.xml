@@ -15,7 +15,15 @@
 								<folder source="Line-SE-AE16" destination="" priority="0" />
 							</files>
 							<typeDescriptor>
-								<type name="Recommended" />
+								<dependencyType>
+									<defaultType name="Recommended" />
+									<patterns>
+										<pattern>
+											<dependencies operator="And"><gameDependency version="1.7.0.0" /></dependencies>
+											<type name="Optional" />
+										</pattern>
+									</patterns>
+								</dependencyType>
 							</typeDescriptor>
 						</plugin>
 						<plugin name="Skyrim 1.7.x (current Steam version)">
@@ -24,7 +32,15 @@
 								<folder source="Line-17" destination="" priority="0" />
 							</files>
 							<typeDescriptor>
-								<type name="Optional" />
+								<dependencyType>
+									<defaultType name="Optional" />
+									<patterns>
+										<pattern>
+											<dependencies operator="And"><gameDependency version="1.7.0.0" /></dependencies>
+											<type name="Recommended" />
+										</pattern>
+									</patterns>
+								</dependencyType>
 							</typeDescriptor>
 						</plugin>
 					</plugins>
