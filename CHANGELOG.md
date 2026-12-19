@@ -21,7 +21,7 @@ Written as changes happen, not reconstructed afterwards (rule 61). Each version 
 >   through `rules-version.ps1 -Action bump`, both of which take their arithmetic from that same
 >   tool. A number typed by hand is wrong until the tool agrees.
 
-## 2.6.2 - 2026-12-19 - untested
+## 2.6.2 - 2026-12-19 - working
 
 ### Fixed
 - The installer pre-selects the build for the player's game version
