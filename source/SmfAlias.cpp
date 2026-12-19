@@ -641,7 +641,13 @@ namespace
 		const auto lowered = Lowered(std::wstring_view(a_path, a_len));
 		constexpr std::wstring_view kPluginsDir = L"\\skse\\plugins\\";
 		if (const auto at = lowered.rfind(kPluginsDir); at != std::wstring::npos) {
-			const std::wstring_view rest(lowered.data() + at + kPluginsDir.size(), lowered.size() - at - kPluginsDir.size());
+			std::wstring_view rest(lowered.data() + at + kPluginsDir.size(), lowered.size() - at - kPluginsDir.size());
+			// SKSE\Plugins\Legacy\ is the one subfolder that does hold SKSE plugins: SKSE-Bridge (Nexus 198900) loads
+			// 1.6.1170 plugins from it on 1.7. They still have to name the framework to be patched (NamesFramework).
+			constexpr std::wstring_view kLegacyDir = L"legacy\\";
+			if (rest.starts_with(kLegacyDir)) {
+				rest.remove_prefix(kLegacyDir.size());
+			}
 			// a DLL in a subfolder of SKSE\Plugins is a library some plugin ships, never an SKSE plugin
 			return rest.find_first_of(L"\\/") == std::wstring_view::npos ? Target::kPlugin : Target::kNone;
 		}

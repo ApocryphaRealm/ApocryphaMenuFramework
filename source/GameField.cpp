@@ -1050,7 +1050,17 @@ namespace gamefield
 		const bool release = b && b->Value() == 0.0f;   // by its value: a press shorter than a frame has no held time (logic library 11217)
 
 		// a release of a press we took is ours too, whatever the claim is now
-		if (pad && release && g_consumedPad.erase(code) != 0) { return true; }
+		// - and the keyboard is told of it: a D-pad direction repeats until its release arrives (PadDirection), and taking the
+		// release here without passing it on left the highlight running for the full 8 s cap (Nexus bug 1192572)
+		if (pad && release && g_consumedPad.erase(code) != 0)
+		{
+			if (a_claim != Claim::kNone)
+			{
+				std::scoped_lock l(g_lock);
+				g_pad.push_back({ 0, code, false });   // no size cap: a dropped release is the bug; one per press we took
+			}
+			return true;
+		}
 		// 2.3.1: and so are its held repeats - an A held on the focused search box must not reach the row under it
 		if (pad && !down && !release && g_consumedPad.count(code) != 0) { return true; }
 

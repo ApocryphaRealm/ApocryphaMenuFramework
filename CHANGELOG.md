@@ -21,6 +21,13 @@ Written as changes happen, not reconstructed afterwards (rule 61). Each version 
 >   through `rules-version.ps1 -Action bump`, both of which take their arithmetic from that same
 >   tool. A number typed by hand is wrong until the tool agrees.
 
+## 2.6.2 - 2026-12-19 - untested
+
+### Fixed
+- The installer pre-selects the build for the player's game version
+- Plugins that SKSE-Bridge loads from SKSE/Plugins/Legacy find the framework under the name SKSEMenuFramework, as those in SKSE/Plugins do
+- On-screen keyboard on a game text box: a D-pad press moves the highlight once. It carried on for up to eight seconds after the button was let go (Nexus bug 1192572); the stick was never affected
+
 ## 2.6.1 - 2026-12-06 - working
 
 ### Fixed
