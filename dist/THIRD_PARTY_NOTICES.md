@@ -39,15 +39,40 @@ licensed under the SIL Open Font License, Version 1.1 (the icons in the package'
 MIT). The full licence text ships beside the fonts as `LICENSE-FontAwesome-Free.txt`. Brand icons are trademarks of their
 respective owners.
 
+## nanosvg - SVG textures for SKSE Menu Framework mods (`include/nanosvg/`, 2.1.3)
+
+https://github.com/memononen/nanosvg - `nanosvg.h` and `nanosvgrast.h`, unmodified (the copies Wheeler-Refined carries).
+They let `LoadTexture` read the `.svg` icons some SKSE Menu Framework mods ship (Walk With Me). zlib licence, from the
+files' own headers:
+
+Copyright (c) 2013-14 Mikko Mononen memon@inside.org. This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages arising from the use of this software. Permission
+is granted to anyone to use this software for any purpose, including commercial applications, and to alter it and
+redistribute it freely, subject to the following restrictions: 1. The origin of this software must not be misrepresented;
+you must not claim that you wrote the original software. If you use this software in a product, an acknowledgment in the
+product documentation would be appreciated but is not required. 2. Altered source versions must be plainly marked as
+such, and must not be misrepresented as being the original software. 3. This notice may not be removed or altered from
+any source distribution. The SVG parser is based on the Anti-Grain Geometry 2.4 SVG example, Copyright (C) 2002-2004
+Maxim Shemanarev (McSeem); the rasteriser on stb_truetype's by Sean Barrett.
+
 ## DevBench consumer API (`include/DevBench/`, `source/DevBench/`)
 
 MIT - the notice is `include/DevBench/DevBenchAPI.LICENSE.txt`, kept with the files.
+
+## Open Animation Replacer's public UI API header (`include/OAR/OpenAnimationReplacerAPI-UI.h`, 2.2.0)
+
+Copied verbatim from github.com/ersh1/OpenAnimationReplacer (src/API, commit f4e7688, Version 3.2.1), as the header itself
+invites ("Copy this file into your own project if you wish to use this API"). Copyright (c) Ersh; GPL-3.0-or-later WITH
+the author's Modding Exception and GPL-3.0 Linking Exception (the repository's COPYING and EXCEPTIONS). Only the
+declarations are used, to call Open Animation Replacer's RequestPluginAPI_UI export and its UI interface's open / close /
+is-open functions (and whether it built a menu this session) when Open Animation Replacer is loaded; nothing of Open
+Animation Replacer is shipped.
 
 ## Notes carried from the previous licence file
 
 Third-party components, each under its own permissive licence:
 
-* Dear ImGui (MIT) - https://github.com/ocornut/imgui
+* Dear ImGui (MIT) - https://github.com/ocornut/imgui - 1.90.8 (docking), built with one change of ours since 2.1.6: an art hook (cmake/ports/imgui/amf-art-hooks.patch) that lets the framework draw its art parts in place of ImGui's boxes, buttons and other shapes
 * CommonLibSSE-NG (MIT) - https://github.com/CharmedBaryon/CommonLibSSE-NG
 * DevBenchAPI header/source (MIT) - the consumer API of DevBench, vendored so the framework can
   register its DevBench driving tools; devbench.dll itself is a separate, optional, GPL program
